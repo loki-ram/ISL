@@ -17,7 +17,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 import numpy as np
 import os
 import time
@@ -108,7 +108,7 @@ class DistillationLoss(nn.Module):
     def __init__(
         self,
         alpha: float = 0.7,
-        temperature: float = 4.0,
+        temperature: float = 2.5,
         smoothing: float = 0.1,
         ignore_index: int = 0
     ):
@@ -239,6 +239,9 @@ class Trainer:
         # Gradient accumulation for memory efficiency
         self.grad_accumulation_steps = config.get("grad_accumulation_steps", 1)
         
+        # Teacher forcing ratio for scheduled sampling (1.0 = always teacher forcing, 0.0 = always autoregressive)
+        self.teacher_forcing_ratio = config.get("teacher_forcing_ratio", 0.7)
+        
         # NaN detection counter
         self.nan_count = 0
         self.max_nan_count = 10  # Stop training if too many NaNs
@@ -259,9 +262,59 @@ class Trainer:
         self.global_step = 0
         self.best_val_loss = float('inf')
     
+    def _scheduled_sampling_forward(self, src: torch.Tensor, src_lens: torch.Tensor, 
+                                     tgt_input: torch.Tensor) -> torch.Tensor:
+        """
+        Token-level scheduled sampling: mix ground-truth and predicted tokens per timestep.
+        
+        At each timestep, with probability teacher_forcing_ratio use ground-truth token,
+        otherwise use the model's previous prediction.
+        
+        Args:
+            src: Source landmarks (batch, seq_len, features)
+            src_lens: Source lengths
+            tgt_input: Target input tokens (batch, tgt_len) - ground truth with <sos>
+        
+        Returns:
+            Logits tensor (batch, tgt_len, vocab_size)
+        """
+        batch_size = src.size(0)
+        tgt_len = tgt_input.size(1)
+        device = src.device
+        
+        # Start with <sos> token
+        current_input = tgt_input[:, :1]  # (batch, 1) - just <sos>
+        
+        all_logits = []
+        
+        for t in range(tgt_len):
+            # Forward pass with current input sequence
+            logits, _ = self.student(src, current_input, src_lens)
+            
+            # Get logits for the last position only
+            last_logits = logits[:, -1:, :]  # (batch, 1, vocab_size)
+            all_logits.append(last_logits)
+            
+            # Decide next input token: teacher forcing or model prediction
+            if t < tgt_len - 1:  # Don't need next token after last step
+                use_ground_truth = np.random.random() < self.teacher_forcing_ratio
+                
+                if use_ground_truth:
+                    next_token = tgt_input[:, t+1:t+2]  # Use ground-truth token
+                else:
+                    next_token = torch.argmax(last_logits, dim=-1)  # Use model's prediction
+                
+                current_input = torch.cat([current_input, next_token], dim=1)
+        
+        # Concatenate all logits
+        return torch.cat(all_logits, dim=1)  # (batch, tgt_len, vocab_size)
+    
     def train_epoch(self, use_distillation: bool = True) -> Dict[str, float]:
         """
-        Train for one epoch.
+        Train for one epoch with token-level scheduled sampling.
+        
+        Uses teacher_forcing_ratio at each timestep to decide whether to use ground-truth
+        tokens or the model's own predictions as input for the next step.
         
         Args:
             use_distillation: Whether to use knowledge distillation
@@ -287,11 +340,17 @@ class Trainer:
             tgt_input = tgt[:, :-1]
             tgt_output = tgt[:, 1:]
             
-            # Forward pass
-            student_logits, _ = self.student(src, tgt_input, src_lens)
+            # Use token-level scheduled sampling (mixes ground-truth and predictions per timestep)
+            # When teacher_forcing_ratio = 1.0, this is equivalent to standard teacher forcing
+            if self.teacher_forcing_ratio >= 1.0:
+                # Pure teacher forcing - use efficient single forward pass
+                student_logits, _ = self.student(src, tgt_input, src_lens)
+            else:
+                # Token-level scheduled sampling
+                student_logits = self._scheduled_sampling_forward(src, src_lens, tgt_input)
             
             if use_distillation:
-                # Get teacher predictions
+                # Get teacher predictions (always use teacher forcing for teacher)
                 with torch.no_grad():
                     teacher_logits, _ = self.teacher(src, tgt_input, src_lens)
                 
@@ -438,7 +497,7 @@ class Trainer:
         self,
         num_epochs: int,
         use_distillation: bool = True,
-        early_stopping_patience: int = 10,
+        early_stopping_patience: int = 30,
         start_epoch: int = 0
     ):
         """
@@ -703,7 +762,7 @@ def main():
     # Training arguments
     parser.add_argument("--epochs", type=int, default=100,
                         help="Number of training epochs")
-    parser.add_argument("--teacher_epochs", type=int, default=30,
+    parser.add_argument("--teacher_epochs", type=int, default=20,
                         help="Number of teacher pre-training epochs")
     parser.add_argument("--batch_size", type=int, default=8,
                         help="Batch size")
@@ -717,10 +776,12 @@ def main():
     # Distillation arguments
     parser.add_argument("--alpha", type=float, default=0.7,
                         help="Weight for CE loss in distillation")
-    parser.add_argument("--temperature", type=float, default=4.0,
+    parser.add_argument("--temperature", type=float, default=3,
                         help="Distillation temperature")
     parser.add_argument("--label_smoothing", type=float, default=0.1,
                         help="Label smoothing factor")
+    parser.add_argument("--teacher_forcing_ratio", type=float, default=1.0,
+                        help="Teacher forcing ratio (1.0 = always use ground truth, lower = more model predictions)")
     
     # Model arguments
     parser.add_argument("--max_seq_len", type=int, default=90,
@@ -802,6 +863,20 @@ def main():
             random_seed=42,
             rebuild_splits=args.rebuild_splits
         )
+        
+        # Limit training samples for overfitting demonstration
+        if args.num_samples is not None and args.num_samples < len(train_loader.dataset):
+            train_dataset = train_loader.dataset
+            num_to_use = min(args.num_samples, len(train_dataset))
+            print(f"\nLimiting training data: {len(train_dataset)} -> {num_to_use} samples")
+            
+            # Create a new DataLoader with only the first N samples
+            train_loader = DataLoader(
+                Subset(train_dataset, range(num_to_use)),
+                batch_size=args.batch_size,
+                shuffle=True,
+                collate_fn=collate_fn
+            )
     
     # Save vocabulary
     os.makedirs(args.checkpoint_dir, exist_ok=True)
@@ -823,6 +898,7 @@ def main():
         "alpha": args.alpha,
         "temperature": args.temperature,
         "label_smoothing": args.label_smoothing,
+        "teacher_forcing_ratio": args.teacher_forcing_ratio,
         "checkpoint_dir": args.checkpoint_dir,
         "log_dir": args.log_dir
     }
@@ -853,7 +929,7 @@ def main():
         trainer.train(
             num_epochs=args.epochs,
             use_distillation=True,
-            early_stopping_patience=10,
+            early_stopping_patience=30,
             start_epoch=start_epoch
         )
     else:

@@ -18,10 +18,57 @@ import math
 import argparse
 from tqdm import tqdm
 
+
 from model import create_student_model, ISLTranslator
 from dataset import Vocabulary, ISLDataset, collate_fn, generate_synthetic_data
 from inference import ISLInference
 from torch.utils.data import DataLoader
+import pandas as pd
+import os
+def load_real_test_data(csv_path, landmarks_dir, vocab, max_seq_len=90):
+    """
+    Load test data strictly using UIDs from test.csv.
+    Only samples where {uid}.npy exists are used.
+    """
+    df = pd.read_csv(csv_path)
+
+    landmarks = []
+    sentences = []
+    used_uids = []
+    missing = 0
+
+    for _, row in df.iterrows():
+        uid = str(row["uid"]).strip()
+        sentence = str(row["text"]).strip()
+
+        npy_path = os.path.join(landmarks_dir, f"{uid}.npy")
+
+        if not os.path.isfile(npy_path):
+            missing += 1
+            continue
+
+        try:
+            lm = np.load(npy_path)
+        except Exception as e:
+            print(f"Failed to load {uid}.npy: {e}")
+            continue
+
+        landmarks.append(lm)
+        sentences.append(sentence)
+        used_uids.append(uid)
+
+    print(f"Loaded {len(landmarks)} test samples")
+    print(f"Skipped {missing} samples due to missing .npy files")
+
+    assert len(landmarks) == len(sentences), "Mismatch in test data!"
+
+    return ISLDataset(
+        landmarks=landmarks,
+        sentences=sentences,
+        vocab=vocab,
+        max_seq_len=max_seq_len,
+        augmentation=None
+    )
 
 
 def levenshtein_distance(s1: List, s2: List) -> int:
@@ -270,7 +317,8 @@ class ISLEvaluator:
         test_loader: DataLoader,
         use_beam_search: bool = False,
         beam_width: int = 3,
-        verbose: bool = True
+        verbose: bool = True,
+        save_predictions: str = None
     ) -> Dict[str, float]:
         """
         Evaluate model on test set.
@@ -280,6 +328,7 @@ class ISLEvaluator:
             use_beam_search: Whether to use beam search
             beam_width: Beam width for beam search
             verbose: Whether to print examples
+            save_predictions: Path to save predictions CSV file
         
         Returns:
             Dictionary of metrics
@@ -352,6 +401,17 @@ class ISLEvaluator:
                 print(f"  Reference:  {all_references[i]}")
                 print(f"  Prediction: {all_hypotheses[i]}")
                 print(f"  WER: {all_wer[i]:.3f}, CER: {all_cer[i]:.3f}")
+        
+        # Save predictions to file
+        if save_predictions:
+            results_df = pd.DataFrame({
+                "reference": all_references,
+                "prediction": all_hypotheses,
+                "wer": all_wer,
+                "cer": all_cer
+            })
+            results_df.to_csv(save_predictions, index=False)
+            print(f"\nPredictions saved to {save_predictions}")
         
         return metrics
     
@@ -441,6 +501,8 @@ def main():
                         help="Use synthetic data for testing")
     parser.add_argument("--num_samples", type=int, default=100,
                         help="Number of synthetic test samples")
+    parser.add_argument("--save_predictions", type=str, default="predictions.csv",
+                        help="Path to save predictions CSV file")
     
     args = parser.parse_args()
     
@@ -475,18 +537,31 @@ def main():
     else:
         # Load from checkpoint
         vocab = Vocabulary.load(args.vocab)
-        
         model = create_student_model(len(vocab), pad_idx=vocab.pad_idx)
         checkpoint = torch.load(args.checkpoint, map_location=device)
-        
         if "student_state_dict" in checkpoint:
             model.load_state_dict(checkpoint["student_state_dict"])
         else:
             model.load_state_dict(checkpoint)
-        
-        # You would load your test data here
-        raise NotImplementedError("Real data loading not implemented")
-    
+
+        # Load real test data
+        test_csv = "D:\\EL_sem5\\scam\\splits\\train.csv"        # UID-based test split
+        landmarks_dir = "D:\\EL_sem5\\scam\\final_cleaned_npy"         # folder containing {uid}.npy
+
+        test_dataset = load_real_test_data(
+            csv_path=test_csv,
+            landmarks_dir=landmarks_dir,
+            vocab=vocab,
+            max_seq_len=90
+        )
+
+        test_loader = DataLoader(
+            test_dataset,
+            batch_size=8,
+            shuffle=False,
+            collate_fn=collate_fn
+        )
+
     # Evaluate
     evaluator = ISLEvaluator(model, vocab, device)
     
@@ -494,7 +569,8 @@ def main():
         test_loader,
         use_beam_search=args.beam_search,
         beam_width=args.beam_width,
-        verbose=True
+        verbose=True,
+        save_predictions=args.save_predictions
     )
     
     evaluator.print_metrics(metrics)
